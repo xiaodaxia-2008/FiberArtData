@@ -102,10 +102,11 @@ Uploads and prunes versioned FiberArt installers under the `Installers/` prefix 
 uv run Scripts/sync_installers.py --version 0.25.5
 # Preview without modifying R2:
 uv run Scripts/sync_installers.py --version 0.25.5 --dry-run
-# Preview post-release cleanup of older managed installers:
-uv run Scripts/sync_installers.py --version 0.25.5 --prune --dry-run
-# Execute verified cleanup:
-uv run Scripts/sync_installers.py --version 0.25.5 --prune
+# Preview post-release cleanup, supplying both verified deployed JSON files and
+# the verified switch time and old cache lifetime, including stale-serving windows:
+uv run Scripts/sync_installers.py --version 0.25.5 --prune --dry-run --expected-latest-json <latest.json> --expected-legacy-json <version.json> --switched-at <ISO8601-with-timezone> --prev-max-age <seconds>
+# After reviewing the preview, repeat without --dry-run. A CDN purge does not
+# invalidate client caches, so the old cache lifetime must still elapse.
 ```
 
 ---

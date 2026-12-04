@@ -9,7 +9,7 @@ Upload and prune FiberArt installers in Cloudflare R2 (Installers/ prefix).
 
 Usage:
     uv run Scripts/sync_installers.py --version 0.25.5 [--dry-run]
-    uv run Scripts/sync_installers.py --version 0.25.5 --prune [--dry-run]
+    uv run Scripts/sync_installers.py --version 0.25.5 --prune [--dry-run] [--cache-purged | --switched-at ISO8601]
 """
 
 from __future__ import annotations
@@ -18,13 +18,16 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -42,9 +45,11 @@ DATA_DIR = Path(__file__).resolve().parent.parent
 LOCAL_DIR = DATA_DIR / "Installers"
 REMOTE_PREFIX = "Installers/"
 CUSTOM_DOMAIN = "https://storage.fiber-art.myshawn.com"
+CUSTOM_HOST = "storage.fiber-art.myshawn.com"
 DEFAULT_LATEST_VERSION_URL = "https://fiberart.myshawn.com/latest_version.json"
 DEFAULT_LEGACY_VERSION_URL = "https://fiberart.myshawn.com/version.json"
 GITHUB_REPO = "xiaodaxia-2008/FiberArtData"
+LOCK_OWNER_ENV = "FIBERART_SYNC_LOCK_OWNER"
 
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 MANAGED_INSTALLER_RE = re.compile(
@@ -81,8 +86,14 @@ class LocalSyncLock:
     def __init__(self, lock_path: Path):
         self.lock_path = lock_path
         self._fp = None
+        self._delegated = False
 
     def __enter__(self) -> "LocalSyncLock":
+        owner = os.environ.get(LOCK_OWNER_ENV)
+        if owner == "delegated":
+            self._delegated = True
+            return self
+
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         self._fp = open(self.lock_path, "a+", encoding="utf-8")
         try:
@@ -100,7 +111,7 @@ class LocalSyncLock:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        if self._fp is None:
+        if self._delegated or self._fp is None:
             return
         try:
             if os.name == "nt":
@@ -136,6 +147,13 @@ def expected_installer_filenames(version: str) -> list[str]:
 
 def build_download_url(s3_key: str) -> str:
     return f"{CUSTOM_DOMAIN}/{s3_key}"
+
+
+def expected_github_download_url(version: str, edition: str) -> str:
+    return (
+        f"https://github.com/{GITHUB_REPO}/releases/download/"
+        f"installer-v{version}/FiberArt-{version}-Windows-AMD64-{edition}.exe"
+    )
 
 
 def parse_managed_installer_key(
@@ -189,7 +207,11 @@ def compute_file_hashes(file_path: Path) -> tuple[int, str, str]:
     return size, hash_md5.hexdigest(), hash_sha256.hexdigest()
 
 
-def load_local_installers(local_dir: Path, version: str) -> list[LocalInstaller]:
+def load_local_installers(
+    local_dir: Path,
+    version: str,
+    expected_sha256_by_edition: dict[str, str] | None = None,
+) -> list[LocalInstaller]:
     """Validate and hash the two expected installers for `version`."""
     if not local_dir.is_dir():
         raise SyncError(f"Local installers directory does not exist: {local_dir}")
@@ -203,6 +225,13 @@ def load_local_installers(local_dir: Path, version: str) -> list[LocalInstaller]
         if size <= 0:
             raise SyncError(f"Local installer is empty (0 bytes): {path}")
         edition = "sentinel" if filename.endswith("-sentinel.exe") else "zenlicense"
+        if expected_sha256_by_edition and edition in expected_sha256_by_edition:
+            expected_sha = expected_sha256_by_edition[edition].lower()
+            if sha256_hex.lower() != expected_sha:
+                raise SyncError(
+                    f"Local installer '{path}' SHA-256 changed or mismatched expected digest: "
+                    f"actual={sha256_hex}, expected={expected_sha}"
+                )
         installers.append(
             LocalInstaller(
                 filename=filename,
@@ -317,7 +346,6 @@ def verify_public_url(
                 )
             return actual_size, actual_sha256
         except SyncError as exc:
-            # Deterministic size/hash mismatches should not be masked by retries unless transient HTTP error
             if "mismatch" in str(exc) or "empty content" in str(exc):
                 raise
             last_exc = exc
@@ -364,7 +392,6 @@ def check_remote_installer_state(
                 f"R2 SHA-256 conflict for '{installer.s3_key}': "
                 f"remote={remote_sha256}, local={installer.sha256}. Refusing to overwrite."
             )
-        return "reuse"
 
     if remote_md5 and remote_md5.lower() != installer.md5.lower():
         raise SyncError(
@@ -372,7 +399,6 @@ def check_remote_installer_state(
             f"remote={remote_md5}, local={installer.md5}. Refusing to overwrite."
         )
 
-    # Legacy object (local-md5 only or missing sha256 metadata): stream-verify actual SHA-256
     streamed_size, streamed_sha256 = _stream_s3_sha256(s3_client, bucket, installer.s3_key)
     if streamed_size != installer.size or streamed_sha256.lower() != installer.sha256.lower():
         raise SyncError(
@@ -391,9 +417,12 @@ def upload_release_installers(
     http_get: Callable[..., tuple[int, dict[str, str], Any]] = default_http_get,
     retries: int = 3,
     retry_delay: float = 1.0,
+    expected_sha256_by_edition: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate, upload (if absent), and verify both installers for `version`."""
-    installers = load_local_installers(local_dir, version)
+    installers = load_local_installers(
+        local_dir, version, expected_sha256_by_edition=expected_sha256_by_edition
+    )
     uploaded: list[str] = []
     reused: list[str] = []
 
@@ -444,7 +473,6 @@ def upload_release_installers(
 
     if not dry_run:
         for inst in installers:
-            # Verify S3 HEAD
             try:
                 head = s3_client.head_object(Bucket=bucket, Key=inst.s3_key)
             except ClientError as exc:
@@ -454,7 +482,6 @@ def upload_release_installers(
                     f"Post-upload S3 size mismatch for '{inst.s3_key}': "
                     f"{head.get('ContentLength')} != {inst.size}"
                 )
-            # Verify public URL reachability, size, and full SHA-256
             verify_public_url(
                 inst.public_url,
                 expected_size=inst.size,
@@ -524,44 +551,94 @@ def default_gh_release_view(version: str) -> dict[str, Any]:
         raise SyncError(f"Invalid JSON from gh release view: {exc}") from exc
 
 
-def verify_github_release_published(
+def verify_github_release_and_get_identities(
     version: str,
-    expected_sizes: dict[str, int] | None = None,
+    expected_identities: dict[str, tuple[int, str]] | None = None,
     gh_checker: Callable[[str], dict[str, Any]] = default_gh_release_view,
-) -> None:
-    """Ensure GitHub release installer-v<version> is published and has both assets."""
+    http_get: Callable[..., tuple[int, dict[str, str], Any]] = default_http_get,
+) -> dict[str, tuple[int, str]]:
+    """
+    Ensure GitHub release installer-v<version> is published, assets are uploaded,
+    public GitHub download URLs are reachable, and return {edition: (size, sha256)}.
+    """
     data = gh_checker(version)
     if data.get("isDraft", True):
         raise SyncError(f"GitHub release installer-v{version} is still a draft")
 
     assets = {a.get("name"): a for a in data.get("assets", []) if isinstance(a, dict)}
+    identities: dict[str, tuple[int, str]] = {}
+
     for filename in expected_installer_filenames(version):
+        edition = "sentinel" if filename.endswith("-sentinel.exe") else "zenlicense"
         asset = assets.get(filename)
         if not asset:
             raise SyncError(
                 f"GitHub release installer-v{version} is missing expected asset: {filename}"
             )
-        size = asset.get("size")
-        if size is not None and int(size) <= 0:
-            raise SyncError(f"GitHub asset {filename} has invalid size: {size}")
-        if expected_sizes and filename in expected_sizes and size is not None:
-            if int(size) != expected_sizes[filename]:
+
+        state = asset.get("state")
+        if str(state).lower() != "uploaded":
+            raise SyncError(
+                f"GitHub asset {filename} is not in uploaded state (state={state})"
+            )
+
+        asset_size = asset.get("size")
+        if asset_size is not None and int(asset_size) <= 0:
+            raise SyncError(f"GitHub asset {filename} has invalid size: {asset_size}")
+
+        expected_size = expected_identities[edition][0] if expected_identities else (int(asset_size) if asset_size is not None else None)
+        expected_sha = expected_identities[edition][1] if expected_identities else None
+
+        if expected_size is not None and asset_size is not None and int(asset_size) != expected_size:
+            raise SyncError(
+                f"GitHub asset {filename} size mismatch: remote={asset_size} != expected={expected_size}"
+            )
+
+        digest = asset.get("digest") or ""
+        asset_sha: str | None = None
+        if isinstance(digest, str) and digest.lower().startswith("sha256:"):
+            asset_sha = digest.split(":", 1)[1].strip().lower()
+            if expected_sha is not None and asset_sha != expected_sha.lower():
                 raise SyncError(
-                    f"GitHub asset {filename} size mismatch: {size} != {expected_sizes[filename]}"
+                    f"GitHub asset {filename} SHA-256 mismatch: remote={asset_sha} != expected={expected_sha}"
                 )
+
+        # Verify public GitHub download URL and stream-verify SHA-256
+        public_gh_url = asset.get("url") or expected_github_download_url(version, edition)
+        dl_size, dl_sha = verify_public_url(
+            public_gh_url,
+            expected_size=expected_size,
+            expected_sha256=expected_sha or asset_sha,
+            http_get=http_get,
+        )
+        identities[edition] = (dl_size, dl_sha.lower())
+
+    return identities
 
 
 def _extract_r2_installers_key(url: str) -> str | None:
-    prefix = f"{CUSTOM_DOMAIN}/"
-    if isinstance(url, str) and url.startswith(prefix):
-        return url[len(prefix) :]
-    return None
+    """
+    Canonicalize URL and return the R2 object key if URL targets CUSTOM_HOST
+    (ignoring scheme case, host case, query string, fragment, and percent-encoding).
+    """
+    if not isinstance(url, str) or not url.strip():
+        return None
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    if (parsed.hostname or "").lower() != CUSTOM_HOST:
+        return None
+    unquoted = urllib.parse.unquote(parsed.path).lstrip("/")
+    normalized = posixpath.normpath(unquoted) if unquoted else ""
+    if normalized == ".":
+        return ""
+    return normalized
 
 
 def _collect_string_urls(obj: Any) -> list[str]:
     urls: list[str] = []
     if isinstance(obj, str):
-        if obj.startswith("http://") or obj.startswith("https://"):
+        if obj.lower().startswith(("http://", "https://")):
             urls.append(obj)
     elif isinstance(obj, dict):
         for val in obj.values():
@@ -572,103 +649,276 @@ def _collect_string_urls(obj: Any) -> list[str]:
     return urls
 
 
+def _parse_cache_control_ttl(cache_control: str | None) -> tuple[bool, int | None]:
+    """
+    Parse Cache-Control header.
+    Returns (explicitly_uncacheable, max_ttl_seconds_or_None).
+    """
+    if not cache_control:
+        return False, None
+    directives = [d.strip().lower() for d in cache_control.split(",") if d.strip()]
+    if "no-store" in directives or "no-cache" in directives:
+        return True, 0
+    ttls: list[int] = []
+    for d in directives:
+        for prefix in ("s-maxage=", "max-age="):
+            if d.startswith(prefix):
+                val_str = d[len(prefix) :].strip().strip('"')
+                if val_str.isdigit():
+                    ttls.append(int(val_str))
+    if not ttls:
+        return False, None
+    max_ttl = max(ttls)
+    return (max_ttl == 0), max_ttl
+
+
+def _verify_endpoint_cache_safe(
+    endpoint_url: str,
+    headers: dict[str, str],
+    cache_purged: bool = False,
+    switched_at: datetime | None = None,
+    prev_max_age: int | None = None,
+    now: datetime | None = None,
+) -> None:
+    """
+    Prove that any previously cached response for `endpoint_url` has expired or been purged.
+    """
+    cc = headers.get("cache-control")
+    age = headers.get("age", "n/a")
+    print(f"[Website Check] {endpoint_url} cache-control={cc or 'n/a'} age={age}")
+
+    # CDN purge cannot invalidate responses already cached by clients.
+    _, header_ttl = _parse_cache_control_ttl(cc)
+    if prev_max_age is None or prev_max_age < 0:
+        raise SyncError(
+            f"Prune blocked: {endpoint_url} requires the verified previous cache lifetime "
+            "via --prev-max-age"
+        )
+
+    effective_ttl = max(
+        x for x in (header_ttl, prev_max_age) if x is not None
+    ) if (header_ttl is not None or prev_max_age is not None) else None
+
+    if effective_ttl is None:
+        raise SyncError(
+            f"Prune blocked: {endpoint_url} has no Cache-Control TTL and neither "
+            "a verified previous cache lifetime was provided to prove old cache expiry"
+        )
+
+    if switched_at is None:
+        raise SyncError(
+            f"Prune blocked: {endpoint_url} is cacheable (TTL={effective_ttl}s, age={age}); "
+            "pass --switched-at <ISO8601> after the verified old cache lifetime elapses"
+        )
+
+    current_time = now or datetime.now(timezone.utc)
+    elapsed = (current_time - switched_at).total_seconds()
+    if elapsed < effective_ttl:
+        remaining = int(effective_ttl - elapsed) + 1
+        raise SyncError(
+            f"Prune blocked: {endpoint_url} old cache window has not expired "
+            f"(elapsed={int(elapsed)}s < TTL={effective_ttl}s, wait ~{remaining}s)"
+        )
+
+
+def _validate_channel_urls(
+    label: str,
+    declared_version: str,
+    sentinel_url: Any,
+    zen_url: Any,
+    target_ver: tuple[int, int, int],
+    candidate_delete_keys: set[str],
+    http_get: Callable[..., tuple[int, dict[str, str], Any]],
+    require_r2: bool = False,
+) -> None:
+    parse_version(declared_version)
+    expected_r2_sentinel = build_download_url(
+        f"{REMOTE_PREFIX}FiberArt-{declared_version}-Windows-AMD64-sentinel.exe"
+    )
+    expected_r2_zen = build_download_url(
+        f"{REMOTE_PREFIX}FiberArt-{declared_version}-Windows-AMD64-zenlicense.exe"
+    )
+    expected_gh_sentinel = expected_github_download_url(declared_version, "sentinel")
+    expected_gh_zen = expected_github_download_url(declared_version, "zenlicense")
+
+    for edition, url_val, exp_r2, exp_gh in (
+        ("sentinel", sentinel_url, expected_r2_sentinel, expected_gh_sentinel),
+        ("zenlicense", zen_url, expected_r2_zen, expected_gh_zen),
+    ):
+        if not isinstance(url_val, str) or not url_val.strip():
+            raise SyncError(
+                f"Prune blocked: {label} is missing download_url_{edition}"
+            )
+        if require_r2:
+            if url_val != exp_r2:
+                raise SyncError(
+                    f"Prune blocked: {label}.download_url_{edition}='{url_val}' != '{exp_r2}'"
+                )
+        else:
+            if url_val not in (exp_r2, exp_gh):
+                # Also check if a canonicalized R2 URL points to a deleted or older installer
+                r2_key = _extract_r2_installers_key(url_val)
+                if r2_key is not None and (
+                    r2_key in candidate_delete_keys
+                    or (
+                        (p := parse_managed_installer_key(r2_key)) is not None
+                        and p[0] < target_ver
+                    )
+                ):
+                    raise SyncError(
+                        f"Prune blocked: {label}.download_url_{edition} still references "
+                        f"older R2 object '{r2_key}'"
+                    )
+                raise SyncError(
+                    f"Prune blocked: {label}.download_url_{edition}='{url_val}' "
+                    f"does not match declared v{declared_version} ({exp_r2} or {exp_gh})"
+                )
+
+        r2_key = _extract_r2_installers_key(url_val)
+        if r2_key is not None:
+            if r2_key in candidate_delete_keys:
+                raise SyncError(
+                    f"Prune blocked: {label}.download_url_{edition} still references '{r2_key}'"
+                )
+            parsed = parse_managed_installer_key(r2_key)
+            if parsed is not None and parsed[0] < target_ver:
+                raise SyncError(
+                    f"Prune blocked: {label}.download_url_{edition} still references "
+                    f"older R2 installer '{r2_key}'"
+                )
+
+        # Verify still-active URL is reachable
+        verify_public_url(url_val, http_get=http_get)
+
+
 def verify_live_endpoints_before_prune(
     version: str,
     candidate_delete_keys: set[str],
     latest_version_url: str = DEFAULT_LATEST_VERSION_URL,
     legacy_version_url: str = DEFAULT_LEGACY_VERSION_URL,
     http_get: Callable[..., tuple[int, dict[str, str], Any]] = default_http_get,
+    expected_latest_json: dict[str, Any] | None = None,
+    expected_legacy_json: dict[str, Any] | None = None,
+    cache_purged: bool = False,
+    switched_at: datetime | None = None,
+    prev_max_age: int | None = None,
+    now: datetime | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """
-    Verify live website JSON endpoints before pruning R2:
-    - Both latest_version.json and version.json must be reachable and valid JSON.
-    - At least one channel in latest_version.json must match `version` and point to
-      the exact R2 URLs for `version`.
-    - Any channel at `version` must have exact R2 URLs for both editions.
-    - No channel in latest_version.json and no field in version.json may reference
-      any key in `candidate_delete_keys` (or any managed R2 installer < `version`).
+    Verify live website JSON endpoints, cache safety, and contracts before pruning R2.
     """
     target_ver = parse_version(version)
-    expected_sentinel_url = build_download_url(
-        f"{REMOTE_PREFIX}FiberArt-{version}-Windows-AMD64-sentinel.exe"
-    )
-    expected_zen_url = build_download_url(
-        f"{REMOTE_PREFIX}FiberArt-{version}-Windows-AMD64-zenlicense.exe"
-    )
 
     latest_data, latest_headers = fetch_json_endpoint(latest_version_url, http_get=http_get)
     legacy_data, legacy_headers = fetch_json_endpoint(legacy_version_url, http_get=http_get)
 
-    print(
-        f"[Website Check] latest_version.json cache-control={latest_headers.get('cache-control', 'n/a')} "
-        f"age={latest_headers.get('age', 'n/a')}"
+    if expected_latest_json is None or expected_legacy_json is None:
+        raise SyncError("Prune blocked: both expected deployed JSON files are required")
+
+    _verify_endpoint_cache_safe(
+        latest_version_url,
+        latest_headers,
+        cache_purged=cache_purged,
+        switched_at=switched_at,
+        prev_max_age=prev_max_age,
+        now=now,
     )
-    print(
-        f"[Website Check] version.json cache-control={legacy_headers.get('cache-control', 'n/a')} "
-        f"age={legacy_headers.get('age', 'n/a')}"
+    _verify_endpoint_cache_safe(
+        legacy_version_url,
+        legacy_headers,
+        cache_purged=cache_purged,
+        switched_at=switched_at,
+        prev_max_age=prev_max_age,
+        now=now,
     )
 
-    matched_target_channel = False
+    if expected_latest_json is not None and latest_data != expected_latest_json:
+        raise SyncError(
+            f"Prune blocked: live {latest_version_url} does not match expected deployed JSON"
+        )
+    if expected_legacy_json is not None and legacy_data != expected_legacy_json:
+        raise SyncError(
+            f"Prune blocked: live {legacy_version_url} does not match expected deployed JSON"
+        )
+
+    expected_r2_sentinel = build_download_url(
+        f"{REMOTE_PREFIX}FiberArt-{version}-Windows-AMD64-sentinel.exe"
+    )
+    expected_r2_zen = build_download_url(
+        f"{REMOTE_PREFIX}FiberArt-{version}-Windows-AMD64-zenlicense.exe"
+    )
+
+    matched_r2_channel = False
     for channel_name in ("stable", "beta"):
         channel = latest_data.get(channel_name)
         if not isinstance(channel, dict):
-            continue
+            raise SyncError(
+                f"Prune blocked: {latest_version_url} is missing required channel '{channel_name}'"
+            )
         ch_ver = str(channel.get("version", ""))
-        ch_sentinel = channel.get("download_url_sentinel", "")
-        ch_zen = channel.get("download_url_zenlicense", "")
+        ch_min = str(channel.get("minimum_supported_version", ""))
+        parse_version(ch_min)
+        ch_sentinel = channel.get("download_url_sentinel")
+        ch_zen = channel.get("download_url_zenlicense")
 
-        if ch_ver == version:
-            matched_target_channel = True
-            if ch_sentinel != expected_sentinel_url:
-                raise SyncError(
-                    f"latest_version.json channel '{channel_name}' is at v{version} "
-                    f"but download_url_sentinel='{ch_sentinel}' != '{expected_sentinel_url}'"
-                )
-            if ch_zen != expected_zen_url:
-                raise SyncError(
-                    f"latest_version.json channel '{channel_name}' is at v{version} "
-                    f"but download_url_zenlicense='{ch_zen}' != '{expected_zen_url}'"
-                )
+        is_target_r2 = (
+            ch_ver == version
+            and ch_sentinel == expected_r2_sentinel
+            and ch_zen == expected_r2_zen
+        )
+        if is_target_r2:
+            matched_r2_channel = True
 
-        for field_name, url_val in (
-            ("download_url_sentinel", ch_sentinel),
-            ("download_url_zenlicense", ch_zen),
-        ):
+        _validate_channel_urls(
+            label=f"latest_version.json:{channel_name}",
+            declared_version=ch_ver,
+            sentinel_url=ch_sentinel,
+            zen_url=ch_zen,
+            target_ver=target_ver,
+            candidate_delete_keys=candidate_delete_keys,
+            http_get=http_get,
+            require_r2=False,
+        )
+
+    if not matched_r2_channel:
+        raise SyncError(
+            f"Prune blocked: neither 'stable' nor 'beta' in {latest_version_url} "
+            f"is at target v{version} with R2 download URLs"
+        )
+
+    # Validate legacy version.json contract strictly (rejects {} or missing fields)
+    legacy_ver = str(legacy_data.get("version", ""))
+    if not legacy_ver:
+        raise SyncError(f"Prune blocked: {legacy_version_url} is missing 'version'")
+    _validate_channel_urls(
+        label="version.json",
+        declared_version=legacy_ver,
+        sentinel_url=legacy_data.get("download_url_sentinel"),
+        zen_url=legacy_data.get("download_url_zenlicense"),
+        target_ver=target_ver,
+        candidate_delete_keys=candidate_delete_keys,
+        http_get=http_get,
+        require_r2=False,
+    )
+
+    # Scan all remaining URLs in both JSONs (with URL canonicalization)
+    for source_name, payload in (
+        ("latest_version.json", latest_data),
+        ("version.json", legacy_data),
+    ):
+        for url_val in _collect_string_urls(payload):
             r2_key = _extract_r2_installers_key(url_val)
             if r2_key is None:
                 continue
             if r2_key in candidate_delete_keys:
                 raise SyncError(
-                    f"Prune blocked: latest_version.json '{channel_name}.{field_name}' "
-                    f"still references '{r2_key}'"
+                    f"Prune blocked: {source_name} still references '{r2_key}' via '{url_val}'"
                 )
             parsed = parse_managed_installer_key(r2_key)
             if parsed is not None and parsed[0] < target_ver:
                 raise SyncError(
-                    f"Prune blocked: latest_version.json '{channel_name}.{field_name}' "
-                    f"still references older R2 installer '{r2_key}'"
+                    f"Prune blocked: {source_name} still references older R2 installer '{r2_key}'"
                 )
-
-    if not matched_target_channel:
-        raise SyncError(
-            f"Prune blocked: neither 'stable' nor 'beta' in {latest_version_url} "
-            f"is at target version {version} (possible stale CDN cache or un-synced config)"
-        )
-
-    # Check legacy version.json for any references to candidate_delete_keys or older R2 installers
-    for url_val in _collect_string_urls(legacy_data):
-        r2_key = _extract_r2_installers_key(url_val)
-        if r2_key is None:
-            continue
-        if r2_key in candidate_delete_keys:
-            raise SyncError(
-                f"Prune blocked: {legacy_version_url} still references '{r2_key}'"
-            )
-        parsed = parse_managed_installer_key(r2_key)
-        if parsed is not None and parsed[0] < target_ver:
-            raise SyncError(
-                f"Prune blocked: {legacy_version_url} still references older R2 installer '{r2_key}'"
-            )
 
     return latest_data, legacy_data
 
@@ -683,6 +933,12 @@ def prune_old_installers(
     gh_checker: Callable[[str], dict[str, Any]] = default_gh_release_view,
     latest_version_url: str = DEFAULT_LATEST_VERSION_URL,
     legacy_version_url: str = DEFAULT_LEGACY_VERSION_URL,
+    expected_latest_json: dict[str, Any] | None = None,
+    expected_legacy_json: dict[str, Any] | None = None,
+    cache_purged: bool = False,
+    switched_at: datetime | None = None,
+    prev_max_age: int | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Verify live release state and prune strictly older managed installers in R2."""
     target_ver = parse_version(version)
@@ -719,30 +975,25 @@ def prune_old_installers(
             f"Prune blocked: current version v{version} is missing on R2: {', '.join(missing_current)}"
         )
 
-    # Verify current version objects (against local if present, and always via R2 HEAD + public URL)
-    local_by_key: dict[str, LocalInstaller] = {}
-    if local_dir.is_dir():
-        all_local_present = all((local_dir / fn).is_file() for fn in expected_installer_filenames(version))
-        if all_local_present:
-            for inst in load_local_installers(local_dir, version):
-                local_by_key[inst.s3_key] = inst
-
-    expected_sizes: dict[str, int] = {}
-    for s3_key in sorted(expected_keys):
-        filename = s3_key[len(REMOTE_PREFIX) :]
-        if s3_key in local_by_key:
-            inst = local_by_key[s3_key]
+    # Establish trusted (size, sha256) per edition
+    trusted_identities: dict[str, tuple[int, str]] = {}
+    if local_dir.is_dir() and all(
+        (local_dir / fn).is_file() for fn in expected_installer_filenames(version)
+    ):
+        for inst in load_local_installers(local_dir, version):
             state = check_remote_installer_state(s3_client, bucket, inst)
             if state != "reuse":
-                raise SyncError(f"Unexpected R2 state for {s3_key}: {state}")
+                raise SyncError(f"Unexpected R2 state for {inst.s3_key}: {state}")
             verify_public_url(
                 inst.public_url,
                 expected_size=inst.size,
                 expected_sha256=inst.sha256,
                 http_get=http_get,
             )
-            expected_sizes[filename] = inst.size
-        else:
+            trusted_identities[inst.edition] = (inst.size, inst.sha256.lower())
+    else:
+        for s3_key in sorted(expected_keys):
+            edition = "sentinel" if s3_key.endswith("-sentinel.exe") else "zenlicense"
             try:
                 head = s3_client.head_object(Bucket=bucket, Key=s3_key)
             except ClientError as exc:
@@ -750,25 +1001,43 @@ def prune_old_installers(
             remote_size = head.get("ContentLength")
             metadata = {k.lower(): v for k, v in (head.get("Metadata") or {}).items()}
             remote_sha256 = metadata.get("local-sha256")
-            verify_public_url(
+            streamed_size, streamed_sha = _stream_s3_sha256(s3_client, bucket, s3_key)
+            if remote_size is not None and int(remote_size) != streamed_size:
+                raise SyncError(f"R2 size mismatch for '{s3_key}'")
+            if remote_sha256 and remote_sha256.lower() != streamed_sha.lower():
+                raise SyncError(f"R2 metadata SHA-256 mismatch for '{s3_key}'")
+            remote_sha256 = streamed_sha
+            remote_size = streamed_size
+
+            dl_size, dl_sha = verify_public_url(
                 build_download_url(s3_key),
                 expected_size=int(remote_size) if remote_size is not None else None,
                 expected_sha256=remote_sha256,
                 http_get=http_get,
             )
-            if remote_size is not None:
-                expected_sizes[filename] = int(remote_size)
+            trusted_identities[edition] = (dl_size, dl_sha.lower())
 
-    # Verify GitHub release is published
-    verify_github_release_published(version, expected_sizes=expected_sizes, gh_checker=gh_checker)
+    # Verify GitHub release is published and matches the EXACT same (size, sha256) as R2
+    verify_github_release_and_get_identities(
+        version,
+        expected_identities=trusted_identities,
+        gh_checker=gh_checker,
+        http_get=http_get,
+    )
 
-    # Verify live website JSONs and ensure zero references to candidate_delete_keys
+    # Verify live website JSONs, cache expiry, and zero references to candidate_delete_keys
     verify_live_endpoints_before_prune(
         version=version,
         candidate_delete_keys=set(candidate_delete_keys),
         latest_version_url=latest_version_url,
         legacy_version_url=legacy_version_url,
         http_get=http_get,
+        expected_latest_json=expected_latest_json,
+        expected_legacy_json=expected_legacy_json,
+        cache_purged=cache_purged,
+        switched_at=switched_at,
+        prev_max_age=prev_max_age,
+        now=now,
     )
 
     print(f"\n[Prune Plan] Target version: v{version}")
@@ -810,7 +1079,6 @@ def prune_old_installers(
                 print(f"[Failed] to delete {key}: {exc}", file=sys.stderr)
                 failed.append((key, str(exc)))
 
-    # Re-list R2 to verify final state
     remaining_keys = set(list_remote_keys(s3_client, bucket, REMOTE_PREFIX))
     missing_after = sorted(expected_keys - remaining_keys)
     if missing_after:
@@ -864,6 +1132,21 @@ def create_s3_client_from_env() -> tuple[Any, str]:
     return s3, bucket_name
 
 
+def _parse_iso_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        raise ValueError("--switched-at must include a timezone")
+    return dt
+
+
+def _load_json_file(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def run_cli(
     argv: list[str] | None = None,
     s3_client: Any = None,
@@ -874,6 +1157,7 @@ def run_cli(
     latest_version_url: str = DEFAULT_LATEST_VERSION_URL,
     legacy_version_url: str = DEFAULT_LEGACY_VERSION_URL,
     lock_path: Path | None = None,
+    now: datetime | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(
         description="Upload or prune versioned FiberArt installers in R2 Installers/."
@@ -893,6 +1177,50 @@ def run_cli(
         action="store_true",
         help="Verify live website/GitHub/R2 state and delete older managed installers from R2.",
     )
+    parser.add_argument(
+        "--local-dir",
+        type=Path,
+        default=None,
+        help="Override local installers directory (e.g., immutable staging directory).",
+    )
+    parser.add_argument(
+        "--expected-sentinel-sha256",
+        default=None,
+        help="Enforce expected SHA-256 for the Sentinel installer.",
+    )
+    parser.add_argument(
+        "--expected-zenlicense-sha256",
+        default=None,
+        help="Enforce expected SHA-256 for the ZenLicense installer.",
+    )
+    parser.add_argument(
+        "--expected-latest-json",
+        type=Path,
+        default=None,
+        help="Optional local latest_version.json to compare against live endpoint.",
+    )
+    parser.add_argument(
+        "--expected-legacy-json",
+        type=Path,
+        default=None,
+        help="Optional local version.json to compare against live endpoint.",
+    )
+    parser.add_argument(
+        "--cache-purged",
+        action="store_true",
+        help="Record CDN purge; the previous client cache lifetime must still elapse.",
+    )
+    parser.add_argument(
+        "--switched-at",
+        default=None,
+        help="ISO-8601 timestamp when website JSON switch completed (used to verify TTL expiry).",
+    )
+    parser.add_argument(
+        "--prev-max-age",
+        type=int,
+        default=None,
+        help="Previous Cache-Control max-age (seconds) if stricter than current response.",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -900,31 +1228,45 @@ def run_cli(
         if s3_client is None or bucket_name is None:
             s3_client, bucket_name = create_s3_client_from_env()
 
+        effective_local_dir = args.local_dir if args.local_dir is not None else local_dir
+        expected_hashes: dict[str, str] = {}
+        if args.expected_sentinel_sha256:
+            expected_hashes["sentinel"] = args.expected_sentinel_sha256
+        if args.expected_zenlicense_sha256:
+            expected_hashes["zenlicense"] = args.expected_zenlicense_sha256
+
         effective_lock = lock_path or (DATA_DIR / ".sync_installers.lock")
         with LocalSyncLock(effective_lock):
             if args.prune:
                 prune_old_installers(
                     s3_client=s3_client,
                     bucket=bucket_name,
-                    local_dir=local_dir,
+                    local_dir=effective_local_dir,
                     version=args.version,
                     dry_run=args.dry_run,
                     http_get=http_get,
                     gh_checker=gh_checker,
                     latest_version_url=latest_version_url,
                     legacy_version_url=legacy_version_url,
+                    expected_latest_json=_load_json_file(args.expected_latest_json),
+                    expected_legacy_json=_load_json_file(args.expected_legacy_json),
+                    cache_purged=args.cache_purged,
+                    switched_at=_parse_iso_datetime(args.switched_at),
+                    prev_max_age=args.prev_max_age,
+                    now=now,
                 )
             else:
                 upload_release_installers(
                     s3_client=s3_client,
                     bucket=bucket_name,
-                    local_dir=local_dir,
+                    local_dir=effective_local_dir,
                     version=args.version,
                     dry_run=args.dry_run,
                     http_get=http_get,
+                    expected_sha256_by_edition=expected_hashes or None,
                 )
         return 0
-    except SyncError as exc:
+    except (SyncError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

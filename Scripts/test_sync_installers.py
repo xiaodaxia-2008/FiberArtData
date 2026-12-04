@@ -12,12 +12,29 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from botocore.exceptions import ClientError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sync_installers as si  # noqa: E402
+
+
+class TestCacheEvidence(unittest.TestCase):
+    def test_new_uncacheable_response_does_not_prove_old_cache_expired(self):
+        now = datetime.now(timezone.utc)
+        with self.assertRaises(si.SyncError):
+            si._verify_endpoint_cache_safe("https://example.test", {"cache-control": "no-store"})
+        with self.assertRaises(si.SyncError):
+            si._verify_endpoint_cache_safe(
+                "https://example.test", {"cache-control": "no-store"},
+                switched_at=now - timedelta(seconds=10), prev_max_age=60, now=now,
+            )
+        si._verify_endpoint_cache_safe(
+            "https://example.test", {"cache-control": "no-store"},
+            switched_at=now - timedelta(seconds=61), prev_max_age=60, now=now,
+        )
 
 
 def _client_error(code: str, message: str = "error") -> ClientError:
@@ -158,8 +175,8 @@ def _gh_published(version: str) -> dict:
         "tagName": f"installer-v{version}",
         "isDraft": False,
         "assets": [
-            {"name": f"FiberArt-{version}-Windows-AMD64-sentinel.exe", "size": 8},
-            {"name": f"FiberArt-{version}-Windows-AMD64-zenlicense.exe", "size": 3},
+            {"name": f"FiberArt-{version}-Windows-AMD64-sentinel.exe", "size": 8, "state": "uploaded", "digest": "sha256:" + hashlib.sha256(b"SENTINEL").hexdigest()},
+            {"name": f"FiberArt-{version}-Windows-AMD64-zenlicense.exe", "size": 3, "state": "uploaded", "digest": "sha256:" + hashlib.sha256(b"ZEN").hexdigest()},
         ],
     }
 
@@ -304,6 +321,9 @@ class TestSyncInstallers(unittest.TestCase):
 
     def _setup_r2_for_prune(self, current_ver: str = "0.25.5"):
         _make_installers(self.local_dir, current_ver)
+        for ver in (current_ver, "0.25.4", "0.21.5"):
+            for edition, body in (("sentinel", b"SENTINEL"), ("zenlicense", b"ZEN")):
+                self.http.set_bytes(si.expected_github_download_url(ver, edition), body)
         self.s3.put_fake_object(
             f"Installers/FiberArt-{current_ver}-Windows-AMD64-sentinel.exe",
             b"SENTINEL",
@@ -325,6 +345,47 @@ class TestSyncInstallers(unittest.TestCase):
         self.s3.put_fake_object("Installers/README.md", b"DOC")
         self.s3.put_fake_object("Installers/OtherApp-0.25.4-Windows-AMD64-sentinel.exe", b"OTHER")
 
+    def _run_prune(self, args, **kwargs):
+        latest = self.tmp_path / "latest.json"
+        legacy = self.tmp_path / "legacy.json"
+        for path, url in ((latest, si.DEFAULT_LATEST_VERSION_URL), (legacy, si.DEFAULT_LEGACY_VERSION_URL)):
+            path.write_bytes(self.http.routes.get(url, (200, {}, b"{}"))[2])
+        return si.run_cli(args + ["--switched-at", "2020-01-01T00:00:00+00:00", "--prev-max-age", "60", "--expected-latest-json", str(latest), "--expected-legacy-json", str(legacy)], **kwargs)
+
+    def test_prune_rejects_references_digest_and_cache_before_delete(self):
+        self._setup_r2_for_prune()
+        def channel(version, github=False):
+            return {"version": version, "minimum_supported_version": "0.14.0", **{
+                "download_url_" + edition: (si.expected_github_download_url(version, edition) if github else
+                    f"{si.CUSTOM_DOMAIN}/Installers/FiberArt-{version}-Windows-AMD64-{edition}.exe")
+                for edition in ("sentinel", "zenlicense")}}
+        latest = {"stable": channel("0.25.5"), "beta": channel("0.25.5", True)}
+        legacy = channel("0.21.5", True)
+        def check(latest_value, legacy_value, checker=_gh_published, **kwargs):
+            self.http.set_json(si.DEFAULT_LATEST_VERSION_URL, latest_value)
+            self.http.set_json(si.DEFAULT_LEGACY_VERSION_URL, legacy_value)
+            if kwargs.get("cache_purged"):
+                kwargs.update(switched_at=datetime(2020, 1, 1, tzinfo=timezone.utc), prev_max_age=60)
+            with self.assertRaises(si.SyncError):
+                si.prune_old_installers(self.s3, "fiber-art", self.local_dir, "0.25.5",
+                    http_get=self.http, gh_checker=checker, expected_latest_json=latest_value,
+                    expected_legacy_json=legacy_value, **kwargs)
+            self.assertEqual(self.s3.delete_calls, [])
+        check(latest, legacy)  # New response, but no proof the old cache expired.
+        bad = json.loads(json.dumps(latest))
+        bad["beta"] = channel("0.25.4")
+        bad["beta"]["download_url_sentinel"] += "?download=1"
+        check(bad, legacy, cache_purged=True)
+        bad_legacy = channel("0.21.5")
+        bad_legacy["download_url_zenlicense"] = bad_legacy["download_url_zenlicense"].replace("FiberArt-", "FiberArt%2D")
+        check(latest, bad_legacy, cache_purged=True)
+        check(latest, {}, cache_purged=True)
+        def wrong_digest(version):
+            result = _gh_published(version)
+            result["assets"][0]["digest"] = "sha256:" + "0" * 64
+            return result
+        check(latest, legacy, wrong_digest, cache_purged=True)
+
     def test_prune_dry_run_and_execute_with_protected_keys(self):
         self._setup_r2_for_prune("0.25.5")
         self.http.set_json(
@@ -332,11 +393,13 @@ class TestSyncInstallers(unittest.TestCase):
             {
                 "beta": {
                     "version": "0.25.5",
+                    "minimum_supported_version": "0.14.0",
                     "download_url_sentinel": f"{si.CUSTOM_DOMAIN}/Installers/FiberArt-0.25.5-Windows-AMD64-sentinel.exe",
                     "download_url_zenlicense": f"{si.CUSTOM_DOMAIN}/Installers/FiberArt-0.25.5-Windows-AMD64-zenlicense.exe",
                 },
                 "stable": {
                     "version": "0.25.4",
+                    "minimum_supported_version": "0.14.0",
                     "download_url_sentinel": "https://github.com/xiaodaxia-2008/FiberArtData/releases/download/installer-v0.25.4/FiberArt-0.25.4-Windows-AMD64-sentinel.exe",
                     "download_url_zenlicense": "https://github.com/xiaodaxia-2008/FiberArtData/releases/download/installer-v0.25.4/FiberArt-0.25.4-Windows-AMD64-zenlicense.exe",
                 },
@@ -352,7 +415,7 @@ class TestSyncInstallers(unittest.TestCase):
         )
 
         # Dry run performs 0 deletes
-        rc_dry = si.run_cli(
+        rc_dry = self._run_prune(
             ["--version", "0.25.5", "--prune", "--dry-run"],
             s3_client=self.s3,
             bucket_name="fiber-art",
@@ -366,7 +429,7 @@ class TestSyncInstallers(unittest.TestCase):
         self.assertGreater(self.s3.list_calls, 0)
 
         # Real prune deletes only the 3 older managed keys
-        rc = si.run_cli(
+        rc = self._run_prune(
             ["--version", "0.25.5", "--prune"],
             s3_client=self.s3,
             bucket_name="fiber-art",
@@ -412,7 +475,7 @@ class TestSyncInstallers(unittest.TestCase):
             },
         )
         self.http.set_json(si.DEFAULT_LEGACY_VERSION_URL, {"version": "0.21.5"})
-        rc = si.run_cli(
+        rc = self._run_prune(
             ["--version", "0.25.5", "--prune"],
             s3_client=self.s3,
             bucket_name="fiber-art",
@@ -447,7 +510,7 @@ class TestSyncInstallers(unittest.TestCase):
                 "download_url_sentinel": f"{si.CUSTOM_DOMAIN}/Installers/FiberArt-0.21.5-Windows-AMD64-sentinel.exe",
             },
         )
-        rc2 = si.run_cli(
+        rc2 = self._run_prune(
             ["--version", "0.25.5", "--prune"],
             s3_client=self.s3,
             bucket_name="fiber-art",
@@ -462,7 +525,7 @@ class TestSyncInstallers(unittest.TestCase):
     def test_prune_blocked_on_stale_version_0_25_10_vs_0_25_9(self):
         self._setup_r2_for_prune("0.25.9")
         self.s3.put_fake_object("Installers/FiberArt-0.25.10-Windows-AMD64-sentinel.exe", b"NEWER")
-        rc = si.run_cli(
+        rc = self._run_prune(
             ["--version", "0.25.9", "--prune"],
             s3_client=self.s3,
             bucket_name="fiber-art",
@@ -488,7 +551,7 @@ class TestSyncInstallers(unittest.TestCase):
             },
         )
         self.http.set_json(si.DEFAULT_LEGACY_VERSION_URL, {"version": "0.21.5"})
-        rc = si.run_cli(
+        rc = self._run_prune(
             ["--version", "0.25.5", "--prune"],
             s3_client=self.s3,
             bucket_name="fiber-art",
@@ -502,7 +565,7 @@ class TestSyncInstallers(unittest.TestCase):
 
         # Network error reading website JSON
         self.http.errors[si.DEFAULT_LATEST_VERSION_URL] = si.SyncError("HTTP 403 Forbidden")
-        rc2 = si.run_cli(
+        rc2 = self._run_prune(
             ["--version", "0.25.5", "--prune"],
             s3_client=self.s3,
             bucket_name="fiber-art",
@@ -521,15 +584,25 @@ class TestSyncInstallers(unittest.TestCase):
             {
                 "stable": {
                     "version": "0.25.5",
+                    "minimum_supported_version": "0.14.0",
                     "download_url_sentinel": f"{si.CUSTOM_DOMAIN}/Installers/FiberArt-0.25.5-Windows-AMD64-sentinel.exe",
                     "download_url_zenlicense": f"{si.CUSTOM_DOMAIN}/Installers/FiberArt-0.25.5-Windows-AMD64-zenlicense.exe",
-                }
+                },
+                "beta": {
+                    "version": "0.25.5", "minimum_supported_version": "0.14.0",
+                    "download_url_sentinel": si.expected_github_download_url("0.25.5", "sentinel"),
+                    "download_url_zenlicense": si.expected_github_download_url("0.25.5", "zenlicense"),
+                },
             },
         )
-        self.http.set_json(si.DEFAULT_LEGACY_VERSION_URL, {"version": "0.21.5"})
+        self.http.set_json(si.DEFAULT_LEGACY_VERSION_URL, {
+            "version": "0.21.5",
+            "download_url_sentinel": si.expected_github_download_url("0.21.5", "sentinel"),
+            "download_url_zenlicense": si.expected_github_download_url("0.21.5", "zenlicense"),
+        })
         self.s3.delete_error_on["Installers/FiberArt-0.25.4-Windows-AMD64-zenlicense.exe"] = _client_error("500", "Internal")
 
-        rc1 = si.run_cli(
+        rc1 = self._run_prune(
             ["--version", "0.25.5", "--prune"],
             s3_client=self.s3,
             bucket_name="fiber-art",
@@ -544,7 +617,7 @@ class TestSyncInstallers(unittest.TestCase):
 
         # Retry succeeds
         self.s3.delete_error_on.clear()
-        rc2 = si.run_cli(
+        rc2 = self._run_prune(
             ["--version", "0.25.5", "--prune"],
             s3_client=self.s3,
             bucket_name="fiber-art",

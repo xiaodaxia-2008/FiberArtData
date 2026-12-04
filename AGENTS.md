@@ -89,24 +89,23 @@ files under `Robots/`. Handles UR (Universal Robots), KUKA, ABB, FANUC,
 MOTOMAN, and STAUBLI formats.
 
 ## `Scripts/sync_installers.py`
-Syncs files in the local `Installers/` folder to the `Installers/` prefix on R2
-(single direction: local → remote, with optional prune of remote-only files).
+Uploads and prunes versioned FiberArt installers under the `Installers/` prefix on Cloudflare R2.
 
 **What it does:**
-1. Walks `Installers/` and computes an MD5 for each file
-2. Uploads only files whose MD5 differs from the `local-md5` metadata stored
-   on the R2 object (skips unchanged files)
-3. Uploads with `local-md5` metadata so future runs can detect changes
-4. Sets `application/x-msdownload` Content-Type for `.exe` files
-5. With `--prune`, lists the `Installers/` prefix and deletes any remote
-   object that has no local counterpart
+1. Validates both local `FiberArt-<version>-Windows-AMD64-{sentinel,zenlicense}.exe` installers in `Installers/` and computes their size, MD5, and SHA-256
+2. Checks R2 `HEAD` metadata (`local-sha256`, or streams legacy `local-md5` objects to verify SHA-256), reusing identical objects and aborting on size/hash conflicts
+3. Uploads missing installers with `local-md5`, `local-sha256`, and `ContentType: application/x-msdownload`, then verifies S3 `HEAD` and full SHA-256 over the public `https://storage.fiber-art.myshawn.com/Installers/` URL
+4. With `--prune` (only after website `latest_version.json` / `version.json` and GitHub Release `installer-v<version>` are verified live and no channel or legacy endpoint references old R2 objects), deletes strictly older managed `FiberArt-<X.Y.Z>-Windows-AMD64-(sentinel|zenlicense).exe` keys directly under `Installers/`, preserving all other keys and prefixes
 
 ```bash
-uv run Scripts/sync_installers.py
-# Preview without uploading:
-uv run Scripts/sync_installers.py --dry-run
-# Mirror deletions: also delete remote files that no longer exist locally:
-uv run Scripts/sync_installers.py --prune
+# Upload and verify installers for a specific version:
+uv run Scripts/sync_installers.py --version 0.25.5
+# Preview without modifying R2:
+uv run Scripts/sync_installers.py --version 0.25.5 --dry-run
+# Preview post-release cleanup of older managed installers:
+uv run Scripts/sync_installers.py --version 0.25.5 --prune --dry-run
+# Execute verified cleanup:
+uv run Scripts/sync_installers.py --version 0.25.5 --prune
 ```
 
 ---

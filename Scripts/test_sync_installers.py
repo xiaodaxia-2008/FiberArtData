@@ -12,8 +12,10 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from botocore.exceptions import ClientError
 
@@ -22,6 +24,18 @@ import sync_installers as si  # noqa: E402
 
 
 class TestCacheEvidence(unittest.TestCase):
+    def test_http_404_is_preserved_and_403_is_error(self):
+        for status in (404, 403):
+            error = urllib.error.HTTPError("https://example.test", status, "error", {}, io.BytesIO())
+            with mock.patch("urllib.request.urlopen", side_effect=error):
+                if status == 404:
+                    actual, _, stream = si.default_http_get("https://example.test")
+                    self.assertEqual(actual, 404)
+                    stream.close()
+                else:
+                    with self.assertRaises(si.SyncError):
+                        si.default_http_get("https://example.test")
+
     def test_new_uncacheable_response_does_not_prove_old_cache_expired(self):
         now = datetime.now(timezone.utc)
         with self.assertRaises(si.SyncError):
@@ -404,6 +418,43 @@ class TestSyncInstallers(unittest.TestCase):
             result["assets"][0]["digest"] = "sha256:" + "0" * 64
             return result
         check(latest, legacy, wrong_digest, cache_purged=True)
+
+    def test_retired_legacy_requires_explicit_404_and_expired_cache(self):
+        self._setup_r2_for_prune()
+        channel = {"version": "0.25.5", "minimum_supported_version": "0.14.0",
+                   **{f"download_url_{edition}": f"{si.CUSTOM_DOMAIN}/Installers/FiberArt-0.25.5-Windows-AMD64-{edition}.exe"
+                      for edition in ("sentinel", "zenlicense")}}
+        latest = {"beta": channel, "stable": channel}
+        self.http.set_json(si.DEFAULT_LATEST_VERSION_URL, latest)
+        expected = self.tmp_path / "expected.json"
+        expected.write_text(json.dumps(latest), encoding="utf-8")
+        now = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        base = ["--version", "0.25.5", "--prune", "--expected-latest-json", str(expected),
+                "--legacy-retired", "--switched-at", "2026-12-03T23:58:00+00:00", "--prev-max-age", "60"]
+        def run(args):
+            return si.run_cli(args, s3_client=self.s3, bucket_name="fiber-art", local_dir=self.local_dir,
+                              http_get=self.http, gh_checker=_gh_published, lock_path=self.lock_path, now=now)
+        for status in (200, 403, 500):
+            self.http.set_json(si.DEFAULT_LEGACY_VERSION_URL, {}, status=status)
+            self.assertNotEqual(run(base), 0)
+            self.assertEqual(self.s3.delete_calls, [])
+        self.http.errors[si.DEFAULT_LEGACY_VERSION_URL] = si.SyncError("network timeout")
+        self.assertNotEqual(run(base), 0)
+        self.assertEqual(self.s3.delete_calls, [])
+        self.http.errors.clear()
+        self.http.set_json(si.DEFAULT_LEGACY_VERSION_URL, {}, status=404)
+        recent = base.copy()
+        recent[recent.index("2026-12-03T23:58:00+00:00")] = "2026-12-03T23:59:30+00:00"
+        self.assertNotEqual(run(recent), 0)
+        self.assertEqual(self.s3.delete_calls, [])
+        self.assertNotEqual(run(base[:-2]), 0)
+        self.assertEqual(self.s3.delete_calls, [])
+        self.assertNotEqual(run([arg for arg in base if arg != "--legacy-retired"]), 0)
+        self.assertEqual(self.s3.delete_calls, [])
+        self.assertEqual(run(base + ["--dry-run"]), 0)
+        self.assertEqual(self.s3.delete_calls, [])
+        self.assertEqual(run(base), 0)
+        self.assertIn("Installers/FiberArt-0.21.5-Windows-AMD64-sentinel.exe", self.s3.delete_calls)
 
     def test_prune_dry_run_and_execute_with_protected_keys(self):
         self._setup_r2_for_prune("0.25.5")

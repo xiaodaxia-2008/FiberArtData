@@ -95,7 +95,7 @@ Uploads and prunes versioned FiberArt installers under the `Installers/` prefix 
 1. Validates both local `FiberArt-<version>-Windows-AMD64-{sentinel,zenlicense}.exe` installers in `Installers/` and computes their size, MD5, and SHA-256
 2. Checks R2 `HEAD` metadata (`local-sha256`, or streams legacy `local-md5` objects to verify SHA-256), reusing identical objects and aborting on size/hash conflicts
 3. Copies validated inputs to a temporary snapshot, uploads missing installers with `local-md5`, `local-sha256`, and `ContentType: application/x-msdownload`, then verifies the actual S3 object and the public `https://storage.fiber-art.myshawn.com/Installers/` content against the same SHA-256
-4. With `--prune` (only after website `latest_version.json` / `version.json` and GitHub Release `installer-v<version>` are verified live and no channel or legacy endpoint references old R2 objects), deletes strictly older managed `FiberArt-<X.Y.Z>-Windows-AMD64-(sentinel|zenlicense).exe` keys directly under `Installers/`, preserving all other keys and prefixes
+4. With `--prune`, verifies the live `latest_version.json`, GitHub Release and either the active legacy `version.json` or an explicitly retired endpoint returning HTTP 404; after the old cache window expires, deletes strictly older managed installer keys directly under `Installers/` and preserves other keys and prefixes.
 
 ```bash
 # Upload and verify installers for a specific version:
@@ -103,8 +103,12 @@ uv run Scripts/sync_installers.py --version 0.25.5
 # Preview without modifying R2:
 uv run Scripts/sync_installers.py --version 0.25.5 --dry-run
 # Preview post-release cleanup, supplying both verified deployed JSON files and
-# the verified switch time and old cache lifetime, including stale-serving windows:
-uv run Scripts/sync_installers.py --version 0.25.5 --prune --dry-run --expected-latest-json <latest.json> --expected-legacy-json <version.json> --switched-at <ISO8601-with-timezone> --prev-max-age <seconds>
+# the verified switch time and old cache lifetime, including stale-serving windows.
+# After version.json is retired, --switched-at must be no earlier than retirement;
+# --prev-max-age must cover both endpoints' previous cache lifetimes:
+uv run Scripts/sync_installers.py --version 0.25.5 --prune --dry-run --expected-latest-json <latest.json> --legacy-retired --switched-at <ISO8601-with-timezone> --prev-max-age <seconds>
+# If the legacy endpoint remains active, replace --legacy-retired with
+# --expected-legacy-json <version.json>.
 # After reviewing the preview, repeat without --dry-run. A CDN purge does not
 # invalidate client caches, so the old cache lifetime must still elapse.
 ```

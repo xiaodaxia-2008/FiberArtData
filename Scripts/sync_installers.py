@@ -9,7 +9,7 @@ Upload and prune FiberArt installers in Cloudflare R2 (Installers/ prefix).
 
 Usage:
     uv run Scripts/sync_installers.py --version 0.25.5 [--dry-run]
-    uv run Scripts/sync_installers.py --version 0.25.5 --prune [--dry-run] --expected-latest-json PATH --expected-legacy-json PATH --switched-at ISO8601 --prev-max-age SECONDS
+    uv run Scripts/sync_installers.py --version 0.25.5 --prune [--dry-run] --expected-latest-json PATH (--expected-legacy-json PATH | --legacy-retired) --switched-at ISO8601 --prev-max-age SECONDS
 """
 
 from __future__ import annotations
@@ -295,6 +295,8 @@ def default_http_get(url: str, timeout: float = 30.0) -> tuple[int, dict[str, st
         headers = {k.lower(): v for k, v in resp.headers.items()}
         return resp.status, headers, resp
     except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc
         raise SyncError(f"HTTP {exc.code} fetching {url}: {exc.reason}") from exc
     except urllib.error.URLError as exc:
         raise SyncError(f"Network error fetching {url}: {exc.reason}") from exc
@@ -808,6 +810,7 @@ def verify_live_endpoints_before_prune(
     switched_at: datetime | None = None,
     prev_max_age: int | None = None,
     now: datetime | None = None,
+    legacy_retired: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     Verify live website JSON endpoints, cache safety, and contracts before pruning R2.
@@ -815,10 +818,22 @@ def verify_live_endpoints_before_prune(
     target_ver = parse_version(version)
 
     latest_data, latest_headers = fetch_json_endpoint(latest_version_url, http_get=http_get)
-    legacy_data, legacy_headers = fetch_json_endpoint(legacy_version_url, http_get=http_get)
-
-    if expected_latest_json is None or expected_legacy_json is None:
-        raise SyncError("Prune blocked: both expected deployed JSON files are required")
+    if expected_latest_json is None:
+        raise SyncError("Prune blocked: expected latest_version.json is required")
+    if legacy_retired:
+        if expected_legacy_json is not None:
+            raise SyncError("Prune blocked: retired legacy endpoint cannot have expected JSON")
+        status, legacy_headers, stream = http_get(legacy_version_url)
+        try:
+            if status != 404:
+                raise SyncError(f"Prune blocked: retired {legacy_version_url} returned HTTP {status}, expected 404")
+        finally:
+            stream.close()
+        legacy_data = {}
+    else:
+        if expected_legacy_json is None:
+            raise SyncError("Prune blocked: expected version.json is required unless explicitly retired")
+        legacy_data, legacy_headers = fetch_json_endpoint(legacy_version_url, http_get=http_get)
 
     _verify_endpoint_cache_safe(
         latest_version_url,
@@ -892,23 +907,20 @@ def verify_live_endpoints_before_prune(
         )
 
     # Validate legacy version.json contract strictly (rejects {} or missing fields)
-    if "is_beta" in legacy_data and not isinstance(legacy_data["is_beta"], bool):
-        raise SyncError("Prune blocked: version.json is_beta must be a boolean")
-    if "minimum_supported_version" in legacy_data and not isinstance(legacy_data["minimum_supported_version"], str):
-        raise SyncError("Prune blocked: version.json minimum_supported_version must be a string")
-    legacy_ver = str(legacy_data.get("version", ""))
-    if not legacy_ver:
-        raise SyncError(f"Prune blocked: {legacy_version_url} is missing 'version'")
-    _validate_channel_urls(
-        label="version.json",
-        declared_version=legacy_ver,
-        sentinel_url=legacy_data.get("download_url_sentinel"),
-        zen_url=legacy_data.get("download_url_zenlicense"),
-        target_ver=target_ver,
-        candidate_delete_keys=candidate_delete_keys,
-        http_get=http_get,
-        require_r2=False,
-    )
+    if not legacy_retired:
+        if "is_beta" in legacy_data and not isinstance(legacy_data["is_beta"], bool):
+            raise SyncError("Prune blocked: version.json is_beta must be a boolean")
+        if "minimum_supported_version" in legacy_data and not isinstance(legacy_data["minimum_supported_version"], str):
+            raise SyncError("Prune blocked: version.json minimum_supported_version must be a string")
+        legacy_ver = str(legacy_data.get("version", ""))
+        if not legacy_ver:
+            raise SyncError(f"Prune blocked: {legacy_version_url} is missing 'version'")
+        _validate_channel_urls(
+            label="version.json", declared_version=legacy_ver,
+            sentinel_url=legacy_data.get("download_url_sentinel"),
+            zen_url=legacy_data.get("download_url_zenlicense"), target_ver=target_ver,
+            candidate_delete_keys=candidate_delete_keys, http_get=http_get, require_r2=False,
+        )
 
     # Scan all remaining URLs in both JSONs (with URL canonicalization)
     for source_name, payload in (
@@ -948,6 +960,7 @@ def prune_old_installers(
     switched_at: datetime | None = None,
     prev_max_age: int | None = None,
     now: datetime | None = None,
+    legacy_retired: bool = False,
 ) -> dict[str, Any]:
     """Verify live release state and prune strictly older managed installers in R2."""
     target_ver = parse_version(version)
@@ -1047,10 +1060,12 @@ def prune_old_installers(
         switched_at=switched_at,
         prev_max_age=prev_max_age,
         now=now,
+        legacy_retired=legacy_retired,
     )
 
     print(f"\n[Prune Plan] Target version: v{version}")
-    print(f"  Protected endpoints: {latest_version_url}, {legacy_version_url}")
+    print(f"  Protected endpoint: {latest_version_url}")
+    print(f"  Legacy endpoint: {legacy_version_url} ({'confirmed retired: HTTP 404' if legacy_retired else 'active'})")
     print(f"  Protected unmanaged objects under {REMOTE_PREFIX}: {len(protected_keys)}")
     for key in protected_keys:
         print(f"    [Protected] {key}")
@@ -1208,11 +1223,16 @@ def run_cli(
         default=None,
         help="Required for prune: expected deployed latest_version.json.",
     )
-    parser.add_argument(
+    legacy_mode = parser.add_mutually_exclusive_group()
+    legacy_mode.add_argument(
         "--expected-legacy-json",
         type=Path,
         default=None,
-        help="Required for prune: expected deployed version.json.",
+        help="Expected deployed version.json when the legacy endpoint remains active.",
+    )
+    legacy_mode.add_argument(
+        "--legacy-retired", action="store_true",
+        help="Assert legacy version.json is retired; prune requires HTTP 404 and expiry of its old cache.",
     )
     parser.add_argument(
         "--cache-purged",
@@ -1263,6 +1283,7 @@ def run_cli(
                     switched_at=_parse_iso_datetime(args.switched_at),
                     prev_max_age=args.prev_max_age,
                     now=now,
+                    legacy_retired=args.legacy_retired,
                 )
             else:
                 upload_release_installers(

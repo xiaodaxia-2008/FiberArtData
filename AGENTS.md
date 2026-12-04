@@ -94,7 +94,7 @@ Uploads and prunes versioned FiberArt installers under the `Installers/` prefix 
 **What it does:**
 1. Validates both local `FiberArt-<version>-Windows-AMD64-{sentinel,zenlicense}.exe` installers in `Installers/` and computes their size, MD5, and SHA-256
 2. Checks R2 `HEAD` metadata (`local-sha256`, or streams legacy `local-md5` objects to verify SHA-256), reusing identical objects and aborting on size/hash conflicts
-3. Uploads missing installers with `local-md5`, `local-sha256`, and `ContentType: application/x-msdownload`, then verifies S3 `HEAD` and full SHA-256 over the public `https://storage.fiber-art.myshawn.com/Installers/` URL
+3. Copies validated inputs to a temporary snapshot, uploads missing installers with `local-md5`, `local-sha256`, and `ContentType: application/x-msdownload`, then verifies the actual S3 object and the public `https://storage.fiber-art.myshawn.com/Installers/` content against the same SHA-256
 4. With `--prune` (only after website `latest_version.json` / `version.json` and GitHub Release `installer-v<version>` are verified live and no channel or legacy endpoint references old R2 objects), deletes strictly older managed `FiberArt-<X.Y.Z>-Windows-AMD64-(sentinel|zenlicense).exe` keys directly under `Installers/`, preserving all other keys and prefixes
 
 ```bash

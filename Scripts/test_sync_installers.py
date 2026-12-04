@@ -35,6 +35,10 @@ class TestCacheEvidence(unittest.TestCase):
             "https://example.test", {"cache-control": "no-store"},
             switched_at=now - timedelta(seconds=61), prev_max_age=60, now=now,
         )
+        si._verify_endpoint_cache_safe(
+            "https://example.test", {"cache-control": "max-age=3600"},
+            switched_at=now - timedelta(seconds=61), prev_max_age=60, now=now,
+        )
 
 
 def _client_error(code: str, message: str = "error") -> ClientError:
@@ -309,14 +313,26 @@ class TestSyncInstallers(unittest.TestCase):
             b"BADBYTES",
         )
         rc2 = si.run_cli(
-            ["--version", "0.25.5"],
-            s3_client=self.s3,
-            bucket_name="fiber-art",
-            local_dir=self.local_dir,
-            http_get=self.http,
-            lock_path=self.lock_path,
+            ["--version", "0.25.5"], s3_client=self.s3, bucket_name="fiber-art",
+            local_dir=self.local_dir, http_get=self.http, lock_path=self.lock_path,
         )
         self.assertNotEqual(rc2, 0)
+        self.assertEqual(self.s3.delete_calls, [])
+
+    def test_upload_detects_changed_origin_when_public_cache_is_stale(self):
+        _make_installers(self.local_dir, "0.25.5")
+        url = f"{si.CUSTOM_DOMAIN}/Installers/FiberArt-0.25.5-Windows-AMD64-sentinel.exe"
+        self.http.set_bytes(url, b"SENTINEL")
+        original_upload = self.s3.upload_file
+        def changed_upload(Filename, Bucket, Key, ExtraArgs=None, Callback=None):
+            if Key.endswith("sentinel.exe"):
+                Path(Filename).write_bytes(b"XXXXXXXX")
+            return original_upload(Filename, Bucket, Key, ExtraArgs, Callback)
+        self.s3.upload_file = changed_upload
+        rc = si.run_cli(["--version", "0.25.5"], s3_client=self.s3, bucket_name="fiber-art",
+                        local_dir=self.local_dir, http_get=self.http, lock_path=self.lock_path)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.s3.objects["Installers/FiberArt-0.25.5-Windows-AMD64-sentinel.exe"]["Body"], b"XXXXXXXX")
         self.assertEqual(self.s3.delete_calls, [])
 
     def _setup_r2_for_prune(self, current_ver: str = "0.25.5"):
@@ -380,6 +396,9 @@ class TestSyncInstallers(unittest.TestCase):
         bad_legacy["download_url_zenlicense"] = bad_legacy["download_url_zenlicense"].replace("FiberArt-", "FiberArt%2D")
         check(latest, bad_legacy, cache_purged=True)
         check(latest, {}, cache_purged=True)
+        for key, value in (("is_beta", "false"), ("minimum_supported_version", 123)):
+            bad_legacy = dict(legacy, **{key: value})
+            check(latest, bad_legacy, cache_purged=True)
         def wrong_digest(version):
             result = _gh_published(version)
             result["assets"][0]["digest"] = "sha256:" + "0" * 64

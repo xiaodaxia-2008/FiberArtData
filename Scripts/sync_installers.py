@@ -9,7 +9,7 @@ Upload and prune FiberArt installers in Cloudflare R2 (Installers/ prefix).
 
 Usage:
     uv run Scripts/sync_installers.py --version 0.25.5 [--dry-run]
-    uv run Scripts/sync_installers.py --version 0.25.5 --prune [--dry-run] [--cache-purged | --switched-at ISO8601]
+    uv run Scripts/sync_installers.py --version 0.25.5 --prune [--dry-run] --expected-latest-json PATH --expected-legacy-json PATH --switched-at ISO8601 --prev-max-age SECONDS
 """
 
 from __future__ import annotations
@@ -20,8 +20,10 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -420,9 +422,18 @@ def upload_release_installers(
     expected_sha256_by_edition: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate, upload (if absent), and verify both installers for `version`."""
-    installers = load_local_installers(
-        local_dir, version, expected_sha256_by_edition=expected_sha256_by_edition
-    )
+    originals = load_local_installers(local_dir, version, expected_sha256_by_edition=expected_sha256_by_edition)
+    with tempfile.TemporaryDirectory(prefix="fiberart-r2-") as temp_dir:
+        for inst in originals:
+            shutil.copyfile(inst.path, Path(temp_dir) / inst.path.name)
+        identities = {inst.edition: inst.sha256 for inst in originals}
+        return _upload_validated_installers(s3_client, bucket, Path(temp_dir), version, dry_run,
+                                            http_get, retries, retry_delay, identities)
+
+
+def _upload_validated_installers(s3_client, bucket, local_dir, version, dry_run,
+                                 http_get, retries, retry_delay, expected_sha256_by_edition):
+    installers = load_local_installers(local_dir, version, expected_sha256_by_edition=expected_sha256_by_edition)
     uploaded: list[str] = []
     reused: list[str] = []
 
@@ -482,6 +493,9 @@ def upload_release_installers(
                     f"Post-upload S3 size mismatch for '{inst.s3_key}': "
                     f"{head.get('ContentLength')} != {inst.size}"
                 )
+            streamed_size, streamed_sha = _stream_s3_sha256(s3_client, bucket, inst.s3_key)
+            if (streamed_size, streamed_sha.lower()) != (inst.size, inst.sha256.lower()):
+                raise SyncError(f"Post-upload R2 content mismatch for '{inst.s3_key}'")
             verify_public_url(
                 inst.public_url,
                 expected_size=inst.size,
@@ -688,22 +702,13 @@ def _verify_endpoint_cache_safe(
     print(f"[Website Check] {endpoint_url} cache-control={cc or 'n/a'} age={age}")
 
     # CDN purge cannot invalidate responses already cached by clients.
-    _, header_ttl = _parse_cache_control_ttl(cc)
     if prev_max_age is None or prev_max_age < 0:
         raise SyncError(
             f"Prune blocked: {endpoint_url} requires the verified previous cache lifetime "
             "via --prev-max-age"
         )
 
-    effective_ttl = max(
-        x for x in (header_ttl, prev_max_age) if x is not None
-    ) if (header_ttl is not None or prev_max_age is not None) else None
-
-    if effective_ttl is None:
-        raise SyncError(
-            f"Prune blocked: {endpoint_url} has no Cache-Control TTL and neither "
-            "a verified previous cache lifetime was provided to prove old cache expiry"
-        )
+    effective_ttl = prev_max_age
 
     if switched_at is None:
         raise SyncError(
@@ -887,6 +892,10 @@ def verify_live_endpoints_before_prune(
         )
 
     # Validate legacy version.json contract strictly (rejects {} or missing fields)
+    if "is_beta" in legacy_data and not isinstance(legacy_data["is_beta"], bool):
+        raise SyncError("Prune blocked: version.json is_beta must be a boolean")
+    if "minimum_supported_version" in legacy_data and not isinstance(legacy_data["minimum_supported_version"], str):
+        raise SyncError("Prune blocked: version.json minimum_supported_version must be a string")
     legacy_ver = str(legacy_data.get("version", ""))
     if not legacy_ver:
         raise SyncError(f"Prune blocked: {legacy_version_url} is missing 'version'")
@@ -1197,13 +1206,13 @@ def run_cli(
         "--expected-latest-json",
         type=Path,
         default=None,
-        help="Optional local latest_version.json to compare against live endpoint.",
+        help="Required for prune: expected deployed latest_version.json.",
     )
     parser.add_argument(
         "--expected-legacy-json",
         type=Path,
         default=None,
-        help="Optional local version.json to compare against live endpoint.",
+        help="Required for prune: expected deployed version.json.",
     )
     parser.add_argument(
         "--cache-purged",
@@ -1213,13 +1222,13 @@ def run_cli(
     parser.add_argument(
         "--switched-at",
         default=None,
-        help="ISO-8601 timestamp when website JSON switch completed (used to verify TTL expiry).",
+        help="Required for prune: switch completion timestamp in ISO-8601 with timezone.",
     )
     parser.add_argument(
         "--prev-max-age",
         type=int,
         default=None,
-        help="Previous Cache-Control max-age (seconds) if stricter than current response.",
+        help="Required for prune: verified previous cache lifetime in seconds, including stale windows.",
     )
     args = parser.parse_args(argv)
 

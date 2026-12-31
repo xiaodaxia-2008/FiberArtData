@@ -632,7 +632,7 @@ def main():
                 brand = "Custom"
                 
         urdf_rel_path = f"Robots/{robot}/{robot}.urdf"
-        zip_url = f"https://storage.fiber-art.myshawn.com/Robots/{robot}.zip"
+        zip_url = f"https://storage-fiberart.myshawn.com/Robots/{robot}.zip"
         
         model_entry = {
             "type": "Robot",

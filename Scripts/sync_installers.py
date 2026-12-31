@@ -46,8 +46,8 @@ else:
 DATA_DIR = Path(__file__).resolve().parent.parent
 LOCAL_DIR = DATA_DIR / "Installers"
 REMOTE_PREFIX = "Installers/"
-CUSTOM_DOMAIN = "https://storage.fiber-art.myshawn.com"
-CUSTOM_HOST = "storage.fiber-art.myshawn.com"
+CUSTOM_DOMAIN = "https://storage-fiberart.myshawn.com"
+CUSTOM_HOST = "storage-fiberart.myshawn.com"
 DEFAULT_LATEST_VERSION_URL = "https://fiberart.myshawn.com/latest_version.json"
 DEFAULT_LEGACY_VERSION_URL = "https://fiberart.myshawn.com/version.json"
 GITHUB_REPO = "xiaodaxia-2008/FiberArtData"

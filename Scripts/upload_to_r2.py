@@ -29,7 +29,7 @@ BUCKET_NAME = os.environ.get("R2_BUCKET_NAME", "fiber-art")
 
 DATA_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CATALOG_FILE = os.path.join(DATA_DIR, "catalog.json")
-R2_BASE_URL = "https://storage.fiber-art.myshawn.com/"
+R2_BASE_URL = "https://storage-fiberart.myshawn.com/"
 MESH_EXTENSIONS = (".dae", ".fbx", ".glb", ".gltf", ".obj", ".ply", ".stl")
 CATEGORIES = [
     {"folder": "Robots", "exts": (".urdf",), "type": "Robot"},
